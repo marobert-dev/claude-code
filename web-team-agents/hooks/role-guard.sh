@@ -4,7 +4,9 @@
 #     Blocks a file change outside the agent's role (exit 2: Claude Code cancels the call and feeds the reason back to
 #     the agent): reviewers only add, update or remove their own single-line marker comments, analyst only TODO:
 #     comments outside the story file and the contract, every other agent only its own paths, and no agent edits
-#     .claude/ or a file outside the workspace.
+#     .claude/ or a file outside the workspace. The one exception outside it: every agent may write under the session
+#     scratchpad Claude Code reports as scratchpad_dir (<temp>/claude/<project-id>/<session-id>/scratchpad/); a call
+#     that reports none gets no exception. A file link, or a link to a missing target, is refused in both places.
 #     Protected settings, which decide what the gate checks (so `"test": "exit 0"` or an ignore pattern would pass it):
 #     the "scripts" and "jest" key of package.json, jest / vitest / playwright / eslint configs, tsconfig*.json (but
 #     compilerOptions.paths and baseUrl), vite.config.* (but its "server" option, once it sets a vitest "test" option).
@@ -45,7 +47,7 @@ case "$MODE" in
 esac
 
 case "$MODE" in protected-*) INPUT="" ;; *) INPUT="$(cat 2>/dev/null || true)" ;; esac
-FIELDS="tool_name tool_input.file_path tool_input.notebook_path tool_input.old_string tool_input.new_string tool_input.content tool_input.replace_all agent_id agent_type session_id cwd"
+FIELDS="tool_name tool_input.file_path tool_input.notebook_path tool_input.old_string tool_input.new_string tool_input.content tool_input.replace_all agent_id agent_type session_id cwd scratchpad_dir"
 
 parse_input () {  # writes each field's raw text to $W/<last path segment>
   local f names i=0 val
@@ -109,6 +111,39 @@ physical () {  # physical <canonical path>: symlinks of its deepest existing dir
 }
 
 block () { printf 'role-guard (%s): %s\n' "$ROLE" "$*" >&2; exit 2; }
+
+# --- the session scratchpad: the one place outside the workspace --------------------------------------------------
+long_name () {  # Windows 8.3 short names expanded, so both spellings of a folder compare equal
+  if [ -n "$WIN" ] && command -v cygpath >/dev/null 2>&1; then norm "$(cygpath -m -l -- "$1" 2>/dev/null || printf '%s' "$1")"
+  else printf '%s' "$1"; fi
+}
+real_path () { local p; p="$(canon "$(norm "$1")")" || return 1; long_name "$(physical "$p")"; }
+
+session_scratchpad () {  # real path of the reported scratchpad; fails unless it is <temp>/claude/<project-id>/<session-id>/scratchpad
+  local reported pad temp_claude
+  reported="$(field scratchpad_dir)"; [ -n "$reported" ] || return 1
+  pad="$(real_path "$reported")" || return 1
+  temp_claude="$(real_path "${TEMP:-${TMPDIR:-/tmp}}")/claude/" || return 1
+  [ "$(lower "${pad:0:${#temp_claude}}")" = "$(lower "$temp_claude")" ] || return 1
+  case "$(lower "${pad:${#temp_claude}}")" in */*/*/*) return 1 ;; ?*/?*/scratchpad) ;; *) return 1 ;; esac
+  printf '%s' "$pad"
+}
+
+in_scratchpad () {  # in_scratchpad <canonical physical target> <scratchpad>
+  local p
+  p="$(long_name "$1")"
+  [ "$(lower "${p:0:${#2}+1}")" = "$(lower "$2")/" ] || return 1
+  # Windows drops trailing dots and spaces from a name, so ".. " could climb out after this check.
+  case "${p:${#2}+1}/" in *[.\ ]/*) return 1 ;; esac
+  ! has_link "$p" "$2"
+}
+
+# physical() resolves folders only: a file link, or a link to a missing target, is still a link after it.
+has_link () {  # has_link <physical path> <folder above it>: a part of the path below the folder is a link
+  local p="$1"
+  while [ "${#p}" -gt "${#2}" ]; do [ -L "$p" ] && return 0; p="${p%/*}"; done
+  return 1
+}
 
 # The hooks of the session agent (claude --agent product-manager) also fire for its subagents' tool calls, with the
 # subagent's agent_type. A call that belongs to another agent is left to that agent's own guard.
@@ -420,7 +455,7 @@ protected_snapshot () {  # take the protected files that are already modified as
 pre_tool () {
   parse_input || exit 0
   not_mine && exit 0
-  local raw root target
+  local raw root target scratchpad
   raw="$(field file_path)"; [ -n "$raw" ] || raw="$(field notebook_path)"
   [ -n "$raw" ] || exit 0
   root="$(norm "${CLAUDE_PROJECT_DIR:-$(field cwd)}")"; [ -n "$root" ] || root="$(norm "$(pwd)")"
@@ -434,8 +469,10 @@ pre_tool () {
   ABS="$target"
   if [ "$(lower "$target")" = "$(lower "$root")" ] || [ "${#target}" -le "${#root}" ] \
      || [ "$(lower "${target:0:${#root}+1}")" != "$(lower "$root")/" ]; then
-    block "$raw is outside the workspace ($root); agents only change files inside it."
+    scratchpad="$(session_scratchpad)" && in_scratchpad "$target" "$scratchpad" && exit 0
+    block "$raw is outside the workspace ($root); agents only change files inside it. The only allowed location outside it is this session's scratchpad (${scratchpad:-none reported for this session})."
   fi
+  has_link "$target" "$root" && block "$raw goes through a link that cannot be judged by its location; use the real path of the file."
   REL="${target:${#root}+1}"
   in_paths '.claude/*' && block ".claude/ holds the pipeline's own agents, hooks and settings; no agent edits it."
   protected_edit_check
