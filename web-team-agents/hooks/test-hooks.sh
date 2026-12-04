@@ -106,8 +106,87 @@ if [ -L linked ]; then   # real symlinks (Git Bash without winsymlinks copies in
   check "a symlinked folder is judged by its target" 2 "$(write_json linked/x.ts "x" | guard dev-frontend)"
 fi
 rm -rf linked "$WS.outside"
+if command -v cygpath >/dev/null 2>&1; then
+  mkdir "$WS.gone" && MSYS_NO_PATHCONV=1 cmd /c mklink /J "$(cygpath -w "$WS/gone")" "$(cygpath -w "$WS.gone")" >/dev/null 2>&1
+  rmdir "$WS.gone"
+  if [ -L gone ]; then
+    check "a junction to a missing folder in the workspace" 2 "$(write_json gone/x.ts "x" | guard dev-frontend)"
+    rm -f gone
+  else echo "SKIP: junctions"; fi
+fi
+printf 'x\n' > "$WS.target"
+MSYS=winsymlinks:nativestrict ln -s "$WS.target" filelink.ts 2>/dev/null
+if [ -L filelink.ts ]; then
+  check "a file link leaving the workspace"  2 "$(write_json filelink.ts "x" | guard dev-frontend)"
+else echo "SKIP: file symlinks in the workspace (not permitted here)"; fi
+rm -f filelink.ts "$WS.target"
 check "Windows-style path is understood"    2 "$(P="$(cygpath -w "$WS/contracts/openapi.yaml" 2>/dev/null || echo "$WS/contracts/openapi.yaml")" \
   jq -n '{tool_name:"Write", agent_id:"w", tool_input:{file_path:$ENV.P, content:"x"}}' | guard dev-backend)"
+
+# --- the session scratchpad: the one place outside the workspace --------------------------------------------------
+FAKE_TEMP="$WS.temp"; mkdir -p "$FAKE_TEMP"   # beside the workspace: mktemp would put it inside, under TMPDIR
+trap 'rm -rf "$WS" "$FAKE_TEMP"' EXIT
+SESSION="$FAKE_TEMP/claude/proj/123456"; PAD="$SESSION/scratchpad"
+mkdir -p "$PAD/sub" "$SESSION/tasks" "$FAKE_TEMP/claude/proj/999/scratchpad" "$FAKE_TEMP/away"
+native () { cygpath -w "$1" 2>/dev/null || printf '%s' "$1"; }
+pad_guard () {  # pad_guard <target> [role] [reported scratchpad_dir, "" for none]
+  MSYS_NO_PATHCONV=1 P="$1" S="${3-$(native "$PAD")}" jq -n \
+    '{tool_name:"Write", agent_id:"p1", session_id:"s1", tool_input:{file_path:$ENV.P, content:"x"}}
+     + (if $ENV.S == "" then {} else {scratchpad_dir:$ENV.S} end)' | TEMP="$FAKE_TEMP" guard "${2:-dev-backend}"
+}
+for role in analyst dev-frontend dev-backend dev-integrator code-reviewer security-reviewer ui-reviewer unit-tester \
+            story-validator doc-writer conventions-scout product-owner product-manager; do
+  check "$role writes in the scratchpad"             0 "$(pad_guard "$PAD/notes.md" "$role")"
+done
+check "a new folder in the scratchpad"              0 "$(pad_guard "$PAD/new/deep/a.js")"
+check "a harmless '..' inside the scratchpad"       0 "$(pad_guard "$PAD/sub/../a.js")"
+check "elsewhere in temp"                           2 "$(pad_guard "$FAKE_TEMP/a.js")"
+check "elsewhere in temp/claude"                    2 "$(pad_guard "$FAKE_TEMP/claude/a.js")"
+check "the session folder"                          2 "$(pad_guard "$SESSION/a.js")"
+check "the session's tasks folder"                  2 "$(pad_guard "$SESSION/tasks/a.output")"
+check "another session's scratchpad"                2 "$(pad_guard "$FAKE_TEMP/claude/proj/999/scratchpad/a.js")"
+check "a sibling with the scratchpad as prefix"     2 "$(pad_guard "$PAD-x/a.js")"
+check "scratchpad/../ traversal"                    2 "$(pad_guard "$PAD/../tasks/a.output")"
+check "a '.. ' segment"                             2 "$(pad_guard "$PAD/.. /a.js")"
+check "no scratchpad reported"                      2 "$(pad_guard "$PAD/a.js" dev-backend "")"
+check "temp reported as the scratchpad"             2 "$(pad_guard "$FAKE_TEMP/a.js" dev-backend "$(native "$FAKE_TEMP")")"
+check "tasks reported as the scratchpad"            2 "$(pad_guard "$SESSION/tasks/a.js" dev-backend "$(native "$SESSION/tasks")")"
+check "a scratchpad outside temp/claude"            2 "$(pad_guard "$FAKE_TEMP/away/p/s/scratchpad/a.js" dev-backend "$(native "$FAKE_TEMP/away/p/s/scratchpad")")"
+check ".claude/ stays blocked"                      2 "$(pad_guard "$WS/.claude/hooks/role-guard.sh")"
+check "elsewhere outside the workspace"             2 "$(pad_guard "$(dirname "$WS")/elsewhere.ts")"
+check "per-role paths stay inside the workspace"    2 "$(pad_guard "$WS/src/total.ts" doc-writer)"
+check "the block message names the scratchpad"      0 "$(MSYS_NO_PATHCONV=1 P="$FAKE_TEMP/a.js" S="$(native "$PAD")" jq -n \
+  '{tool_name:"Write", tool_input:{file_path:$ENV.P, content:"x"}, scratchpad_dir:$ENV.S}' \
+  | TEMP="$FAKE_TEMP" bash .claude/hooks/role-guard.sh dev-backend 2>&1 | grep -q "only allowed location outside it is this session's scratchpad (.*/claude/proj/123456/scratchpad)"; echo $?)"
+if command -v cygpath >/dev/null 2>&1; then
+  check "backslashes"                               0 "$(pad_guard "$(native "$PAD/a.js")")"
+  check "MSYS /tmp form"                            0 "$(pad_guard "$(cygpath -u "$(cygpath -w "$PAD")")/a.js")"
+  win="$(cygpath -m "$PAD")"
+  check "lower-case drive and upper-case path"      0 "$(pad_guard "$(printf '%s' "$win" | tr 'A-Z' 'a-z')/A.JS")"
+  mkdir -p "$PAD/a long folder name"
+  short="$(cygpath -m -s "$PAD/a long folder name")"
+  if [ "$short" != "$(cygpath -m "$PAD/a long folder name")" ]; then   # 8.3 names can be disabled on a volume
+    check "8.3 short target"                        0 "$(pad_guard "$short/a.js")"
+    check "8.3 short scratchpad_dir"                0 "$(pad_guard "$PAD/a.js" dev-backend "$(cygpath -w -s "$PAD")")"
+  else echo "SKIP: 8.3 short names"; fi
+  MSYS_NO_PATHCONV=1 cmd /c mklink /J "$(native "$PAD/junction")" "$(native "$FAKE_TEMP/away")" >/dev/null 2>&1
+  if [ -e "$PAD/junction" ]; then
+    check "a junction leaving the scratchpad"       2 "$(pad_guard "$PAD/junction/a.js")"
+    rmdir "$FAKE_TEMP/away"
+    check "a junction to a missing folder"          2 "$(pad_guard "$PAD/junction/a.js")"
+    mkdir "$FAKE_TEMP/away"
+  else echo "SKIP: junctions"; fi
+fi
+export MSYS=winsymlinks:nativestrict
+ln -s "$FAKE_TEMP/away" "$PAD/dirlink" 2>/dev/null
+: > "$FAKE_TEMP/away/target.js"; ln -s "$FAKE_TEMP/away/target.js" "$PAD/filelink.js" 2>/dev/null
+ln -s "$FAKE_TEMP/away/missing.js" "$PAD/dangling.js" 2>/dev/null
+unset MSYS
+if [ -L "$PAD/filelink.js" ]; then
+  check "a symlinked folder leaving the scratchpad" 2 "$(pad_guard "$PAD/dirlink/a.js")"
+  check "a symlinked file leaving the scratchpad"   2 "$(pad_guard "$PAD/filelink.js")"
+  check "a dangling symlink"                        2 "$(pad_guard "$PAD/dangling.js")"
+else echo "SKIP: symlinks (not permitted here)"; fi
 
 # --- protected settings, judged before an Edit or Write lands -----------------------------------------------------
 # package.json scripts and jest key, test runner config, lint and type-check config. P is a git repo of its own, so
